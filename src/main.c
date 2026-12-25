@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <time.h>
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
@@ -27,6 +28,7 @@ int asc_minlenlim = 8192;
 int no_paths = 0;
 int overwrite_all = 0;
 int exit_code = 0;
+int dos_names_mode = 0;
 
 static int recurse_flag = 0;
 static int store_dirs = 0;
@@ -119,11 +121,11 @@ static void parse_args(int argc, char **argv)
         char arg[256];
         strncpy(arg, argv[i], sizeof(arg)-1);
         arg[sizeof(arg)-1] = 0;
-        str_upper(arg);
         if ((arg[0] == '-' || arg[0] == '/') && !end_options) {
             char sw = arg[1];
             /* A bare "/" or "-" is ignored (verified against LGHA). */
             if (!sw) continue;
+            if (sw >= 'a' && sw <= 'z') sw = (char)(sw - 'a' + 'A');
             switch (sw) {
               case '0':
               case '1':
@@ -142,6 +144,7 @@ static void parse_args(int argc, char **argv)
               case 'F': full_list = 1; break;
               case 'M': move_flag = 1; break;
               case 'Q': quiet = 1; break;
+              case '8': dos_names_mode = 1; break;
               case 'W': {
                   char tmp[256];
                   ensure_backslash(arg + 2, tmp, sizeof(tmp));
@@ -158,7 +161,9 @@ static void parse_args(int argc, char **argv)
               default: show_help(); break;
             }
         } else if (cmd == 0) {
-            switch (arg[0]) {
+            char cc = arg[0];
+            if (cc >= 'a' && cc <= 'z') cc = (char)(cc - 'a' + 'A');
+            switch (cc) {
               case 'A': cmd = 1; break;
               case 'F': cmd = 1; fresh_flag = 1; break;
               case 'U': cmd = 1; update_flag = 1; break;
@@ -182,6 +187,13 @@ static void parse_args(int argc, char **argv)
                 add_include_from_cli(arg, cmd);
             }
         }
+    }
+    if (dos_names_mode) {
+        str_upper(archive_arg);
+        str_upper(temp_prefix);
+        str_upper(extract_prefix);
+        uppercase_patterns(include_list);
+        uppercase_patterns(exclude_list);
     }
     if (!recurse_flag) no_paths = 1;
     append_ha_extension(archive_arg, sizeof(archive_arg));
@@ -458,6 +470,29 @@ static void format_time(U32B t, char *out)
     sprintf(out, "%02u:%02u:%02u", h, m, s);
 }
 
+static void format_entry_datetime(const Fheader *h, char *date, char *tim)
+{
+    if (header_uses_std_time(h)) {
+        time_t tt = (time_t)h->time;
+        struct tm *lt = localtime(&tt);
+        if (lt) {
+            sprintf(date, "%04d-%02d-%02d",
+                    lt->tm_year + 1900, lt->tm_mon + 1, lt->tm_mday);
+            sprintf(tim, "%02d:%02d:%02d",
+                    lt->tm_hour, lt->tm_min, lt->tm_sec);
+            return;
+        }
+        format_date(h->time, date);
+        format_time(h->time, tim);
+        return;
+    }
+    {
+        U32B t = h->time - 0x3840UL;
+        format_date(t, date);
+        format_time(t, tim);
+    }
+}
+
 static void format_attr(unsigned char attr, unsigned char methodraw, char *out)
 {
     unsigned char dl = attr;
@@ -507,22 +542,24 @@ static void do_list(void)
             fatal_lgha(LERR_ARC_ERROR);
         }
         for (i = 0; i < count; i++) {
-            long hpos = pos;
-            pf_lseek(fd, hpos, PF_SEEK_SET);
-            if (!arc_read_header(fd, &h)) fatal_lgha(LERR_ARC_ERROR);
-            pos = hpos + (long)h.mylen + (long)h.clen;
+            long hpos;
+            for (;;) {
+                hpos = pos;
+                pf_lseek(fd, hpos, PF_SEEK_SET);
+                if (!arc_read_header(fd, &h)) fatal_lgha(LERR_ARC_ERROR);
+                pos = hpos + (long)h.mylen + (long)h.clen;
+                if (!h.deleted) break;
+            }
             if (!match_archive_name(h.path, h.name)) {
                 continue;
             }
-            h.time -= 0x3840UL;
             if (full_list) {
                 if (h.path[0] == 0) printf("<none>\n");
                 else printf("%s\n", h.path);
                 pause_check();
             }
             format_rate(h.clen, h.olen, rate);
-            format_date(h.time, date);
-            format_time(h.time, tim);
+            format_entry_datetime(&h, date, tim);
             format_attr(h.attr, h.rawtype, attr);
             sprintf(crc, "%08lX", (unsigned long)h.crc);
             {
@@ -584,6 +621,89 @@ static int decode_entry(int infd, int outfd, const Fheader *h, const char *outna
     return (int)crc;
 }
 
+static void apply_entry_time(const char *path, const Fheader *h)
+{
+    if (touch_flag) return;
+    if (header_uses_std_time(h)) pf_set_unix_time_path(path, h->time);
+    else pf_set_dostime_path(path, ha_time_to_dos(h->time));
+}
+
+static void apply_entry_attrs(const char *path, const Fheader *h)
+{
+    if (h->mdtype == UNIXMDH) {
+        (void)pf_set_unix_attrs(path, h->attr16, h->uid, h->gid);
+    } else {
+        pf_set_attr(path, h->attr);
+    }
+}
+
+static int create_raw_file(const char *path, const unsigned char *buf, U32B len)
+{
+    int fd = pf_open_create(path);
+    if (fd < 0) return -1;
+    if (len != 0 && (U32B)pf_write(fd, buf, (unsigned)len) != len) {
+        pf_close(fd);
+        return -1;
+    }
+    pf_close(fd);
+    return 0;
+}
+
+static void extract_special(int fd, const Fheader *h, const char *outname)
+{
+    U32B n = h->clen;
+    unsigned char *buf = NULL;
+    U32B got;
+    int done = 0;
+
+    if (n != 0) {
+        buf = (unsigned char *)malloc((size_t)n + 1);
+        if (!buf) fatal_lgha(LERR_MEM);
+        got = 0;
+        while (got < n) {
+            int r = pf_read(fd, buf + got, (unsigned)(n - got));
+            if (r <= 0) fatal_lgha(LERR_READ_ERR);
+            got += (U32B)r;
+        }
+        buf[n] = 0;
+    }
+    if (h->mdtype == UNIXMDH && h->mdilen >= 7) {
+        unsigned int type = h->attr16 & 0xf000U;
+        unsigned int mode = h->attr16 & 07777U;
+        if (type == 0xa000U) {
+            const char *target = buf ? (const char *)buf : "";
+            if (pf_make_symlink(target, outname) == 0) {
+                done = 1;
+            } else {
+                U32B l = n;
+                if (l > 0 && buf[l-1] == 0) l--;
+                if (create_raw_file(outname, buf, l) == 0) done = 1;
+            }
+        } else if (type == 0x1000U) {
+            if (pf_make_fifo(outname, mode) == 0) done = 1;
+            else if (create_raw_file(outname, buf, 0) == 0) done = 1;
+        } else if (type == 0x2000U || type == 0x6000U) {
+            unsigned long dev = 0;
+            U32B cp = n;
+            if (cp > sizeof(dev)) cp = sizeof(dev);
+            if (cp && buf) memcpy(&dev, buf, (size_t)cp);
+            if (pf_make_device(outname, mode, dev,
+                               type == 0x6000U) == 0)
+                done = 1;
+            else if (create_raw_file(outname, buf, n) == 0) done = 1;
+        } else {
+            if (create_raw_file(outname, buf, 0) == 0) done = 1;
+        }
+    } else {
+        if (create_raw_file(outname, buf, n) == 0) done = 1;
+    }
+    if (buf) free(buf);
+    if (done) {
+        apply_entry_time(outname, h);
+        apply_entry_attrs(outname, h);
+    }
+}
+
 static void do_extract(void)
 {
     int fd;
@@ -601,6 +721,7 @@ static void do_extract(void)
         pf_lseek(fd, hpos, PF_SEEK_SET);
         if (!arc_read_header(fd, &h)) break;
         nextpos = hpos + (long)h.mylen + (long)h.clen;
+        if (h.deleted) { pos = nextpos; continue; }
         if (!match_archive_name(h.path, h.name)) { pos = nextpos; continue; }
 
         if (no_paths && !test_flag) {
@@ -620,8 +741,17 @@ static void do_extract(void)
 
         if (test_flag) {
             int crc;
-            if (h.attr & 0x10) {
+            if (header_is_dir(&h)) {
                 if (!quiet) { putchar('\r'); fflush(stdout); }
+                pos = nextpos;
+                continue;
+            }
+            if (header_is_special(&h)) {
+                if (!quiet) {
+                    printf("Testing SPC %sDONE\n", outname);
+                    fflush(stdout);
+                    pause_check();
+                }
                 pos = nextpos;
                 continue;
             }
@@ -641,7 +771,7 @@ static void do_extract(void)
             continue;
         }
 
-        if (h.attr & 0x10) {
+        if (header_is_dir(&h)) {
             make_parent_dirs(outname);
             if (!pf_exists(outname)) {
                 pf_mkdir(outname);
@@ -649,7 +779,32 @@ static void do_extract(void)
                 fflush(stdout);
                 pause_check();
             }
+            if (header_uses_std_time(&h)) apply_entry_time(outname, &h);
+            if (h.mdtype == UNIXMDH) apply_entry_attrs(outname, &h);
             if (!quiet) { putchar('\r'); fflush(stdout); }
+            pos = nextpos;
+            continue;
+        }
+
+        if (header_is_special(&h)) {
+            int resp = confirm_overwrite_file(outname);
+            if (resp == 0) { pos = nextpos; continue; }
+            if (resp == 2) break;
+            make_parent_dirs(outname);
+            if (pf_exists(outname)) {
+                pf_set_attr(outname, 0);
+                pf_remove(outname);
+            }
+            if (!quiet) {
+                printf("Making SPC %s", outname);
+                fflush(stdout);
+            }
+            extract_special(fd, &h, outname);
+            if (!quiet) {
+                printf("DONE\n");
+                fflush(stdout);
+                pause_check();
+            }
             pos = nextpos;
             continue;
         }
@@ -682,10 +837,8 @@ static void do_extract(void)
             }
             crc = decode_entry(fd, ofd, &h, outname);
             pf_close(ofd);
-            if (!touch_flag) {
-                pf_set_dostime_path(outname, ha_time_to_dos(h.time));
-            }
-            pf_set_attr(outname, h.attr);
+            apply_entry_time(outname, &h);
+            apply_entry_attrs(outname, &h);
             if ((U32B)crc != h.crc) {
                 printf("CRC Error\n");
             } else if (!quiet) {
@@ -750,7 +903,7 @@ int main(int argc, char **argv)
         show_help();
     }
     parse_args(argc, argv);
-    if (cmd == 0 || strcmp(archive_arg, ".HA") == 0) {
+    if (cmd == 0 || ha_stricmp(archive_arg, ".HA") == 0) {
         show_help();
     }
     banner();

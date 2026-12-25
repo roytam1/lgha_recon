@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #else
+#include <sys/types.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -75,6 +76,26 @@ static U32B dos_from_time(time_t t)
     date = (U32B)((tms->tm_year - 80) << 9) | ((U32B)(tms->tm_mon + 1) << 5) | (U32B)tms->tm_mday;
     tim  = ((U32B)tms->tm_hour << 11) | ((U32B)tms->tm_min << 5) | (U32B)(tms->tm_sec / 2);
     return (date << 16) | tim;
+}
+#endif
+
+#ifdef _WIN32
+/* Convert a UTC FILETIME to standard Unix seconds (32-bit HA timestamp). */
+static U32B systime_from_filetime(const FILETIME *ft)
+{
+    SYSTEMTIME st;
+    long y, era, yoe, doy, doe, days;
+    if (!FileTimeToSystemTime(ft, &st)) return 0;
+    y = (long)st.wYear;
+    if (st.wMonth <= 2) y--;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153L * (long)(st.wMonth + (st.wMonth > 2 ? -3 : 9)) + 2) / 5
+        + (long)st.wDay - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    days = era * 146097 + doe - 719468;
+    return (U32B)days * 86400UL + (U32B)st.wHour * 3600UL
+           + (U32B)st.wMinute * 60UL + (U32B)st.wSecond;
 }
 #endif
 
@@ -256,6 +277,100 @@ int pf_set_attr(const char *path, int attr)
 #endif
 }
 
+#ifdef _WIN32
+static void win_mul32(DWORD a, DWORD b, DWORD *lo, DWORD *hi)
+{
+    DWORD a0 = a & 0xffffUL, a1 = a >> 16;
+    DWORD b0 = b & 0xffffUL, b1 = b >> 16;
+    DWORD p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    DWORD mid = (p00 >> 16) + (p01 & 0xffffUL) + (p10 & 0xffffUL);
+    *lo = (p00 & 0xffffUL) | (mid << 16);
+    *hi = p11 + (p01 >> 16) + (p10 >> 16) + (mid >> 16);
+}
+#endif
+
+int pf_set_unix_attrs(const char *path, unsigned int mode,
+                      unsigned int uid, unsigned int gid)
+{
+#ifdef _WIN32
+    (void)uid;
+    (void)gid;
+    return pf_set_attr(path, (mode & 0x0080U) ? 0x20 : 0x01);
+#else
+    (void)chmod(path, (mode_t)(mode & 07777U));
+    (void)chown(path, (uid_t)uid, (gid_t)gid);
+    return 0;
+#endif
+}
+
+void pf_set_unix_time_path(const char *path, U32B t)
+{
+#ifdef _WIN32
+    HANDLE h;
+    FILETIME ft;
+    DWORD slo, shi, rlo, rhi;
+    slo = 0xb6109100UL + (DWORD)t;
+    shi = 2UL + (slo < 0xb6109100UL ? 1UL : 0UL);
+    win_mul32(slo, 10000000UL, &rlo, &rhi);
+    rhi += shi * 10000000UL;
+    ft.dwLowDateTime = rlo;
+    ft.dwHighDateTime = rhi;
+    h = CreateFileA(path, FILE_WRITE_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        SetFileTime(h, NULL, &ft, &ft);
+        CloseHandle(h);
+    }
+#else
+    struct utimbuf ut;
+    ut.actime = (time_t)t;
+    ut.modtime = (time_t)t;
+    (void)utime(path, &ut);
+#endif
+}
+
+int pf_make_symlink(const char *target, const char *path)
+{
+#ifdef _WIN32
+    typedef BOOLEAN (WINAPI *CSLProc)(LPCSTR, LPCSTR, DWORD);
+    union { FARPROC p; CSLProc f; } u;
+    HMODULE mod = GetModuleHandleA("kernel32.dll");
+    CSLProc fn;
+    if (!mod) return -1;
+    u.p = GetProcAddress(mod, "CreateSymbolicLinkA");
+    fn = u.f;
+    if (!fn) return -1;
+    if (fn(target, path, 0)) return 0;
+    if (fn(target, path, 2)) return 0; /* ALLOW_UNPRIVILEGED_CREATE */
+    return -1;
+#else
+    return symlink(target, path);
+#endif
+}
+
+int pf_make_fifo(const char *path, unsigned int mode)
+{
+#ifdef _WIN32
+    (void)path; (void)mode;
+    return -1;
+#else
+    return mkfifo(path, (mode_t)(mode & 07777U));
+#endif
+}
+
+int pf_make_device(const char *path, unsigned int mode,
+                   unsigned long dev, int is_block)
+{
+#ifdef _WIN32
+    (void)path; (void)mode; (void)dev; (void)is_block;
+    return -1;
+#else
+    return mknod(path, (int)((is_block ? S_IFBLK : S_IFCHR) |
+                            (mode_t)(mode & 07777U)), (dev_t)dev);
+#endif
+}
+
 U32B pf_get_dostime(const char *path)
 {
 #ifdef _WIN32
@@ -331,13 +446,15 @@ int pf_find_first(const char *pattern, FindRec *rec)
         rec->handle = (void *)h;
         rec->valid = 1;
         {
-            /* DOS programs see 8.3 short names; use the alternate name when
-               Windows provides one for a long filename. */
-            const char *src = fd.cAlternateFileName[0] ? fd.cAlternateFileName
-                                                        : fd.cFileName;
+            /* Default: native long/case-preserving name. /8: DOS 8.3
+               short name, uppercased. */
+            const char *src = fd.cFileName;
+            if (dos_names_mode) {
+                if (fd.cAlternateFileName[0]) src = fd.cAlternateFileName;
+            }
             strncpy(rec->name, src, sizeof(rec->name) - 1);
             rec->name[sizeof(rec->name)-1] = 0;
-            pf_uppercase(rec->name);
+            if (dos_names_mode) pf_uppercase(rec->name);
         }
         rec->attr = (unsigned char)map_dos_attr((int)fd.dwFileAttributes);
         rec->size = (U32B)fd.nFileSizeLow;
@@ -348,6 +465,7 @@ int pf_find_first(const char *pattern, FindRec *rec)
                 FileTimeToDosDateTime(&lft, &d, &t)) {
                 rec->dostime = ((U32B)d << 16) | (U32B)t;
             } else rec->dostime = 0;
+            rec->systime = systime_from_filetime(&fd.ftLastWriteTime);
         }
         return 1;
     }
@@ -373,11 +491,13 @@ int pf_find_first(const char *pattern, FindRec *rec)
         dh = (void *)dp;
         rec->handle = dh;
         rec->valid = 2;
+        strncpy(rec->dir, dir, sizeof(rec->dir)-1);
+        rec->dir[sizeof(rec->dir)-1] = 0;
         while ((de = readdir(dp)) != NULL) {
             if (strcmp(pat, "*.*") == 0 || strcmp(pat, "*") == 0 || strcmp(de->d_name, pat) == 0) {
                 strncpy(rec->name, de->d_name, sizeof(rec->name)-1);
                 rec->name[sizeof(rec->name)-1] = 0;
-                pf_uppercase(rec->name);
+                if (dos_names_mode) pf_uppercase(rec->name);
                 {
                     char full[520];
                     struct stat st;
@@ -392,6 +512,7 @@ int pf_find_first(const char *pattern, FindRec *rec)
                         if (!(st.st_mode & 0222)) rec->attr |= 0x01;
                         rec->size = (U32B)st.st_size;
                         rec->dostime = dos_from_time(st.st_mtime);
+                        rec->systime = (U32B)st.st_mtime;
                     }
                 }
                 return 1;
@@ -413,11 +534,13 @@ int pf_find_next(FindRec *rec)
         HANDLE h = (HANDLE)rec->handle;
         if (!FindNextFileA(h, &fd)) return 0;
         {
-            const char *src = fd.cAlternateFileName[0] ? fd.cAlternateFileName
-                                                        : fd.cFileName;
+            const char *src = fd.cFileName;
+            if (dos_names_mode) {
+                if (fd.cAlternateFileName[0]) src = fd.cAlternateFileName;
+            }
             strncpy(rec->name, src, sizeof(rec->name) - 1);
             rec->name[sizeof(rec->name)-1] = 0;
-            pf_uppercase(rec->name);
+            if (dos_names_mode) pf_uppercase(rec->name);
         }
         rec->attr = (unsigned char)map_dos_attr((int)fd.dwFileAttributes);
         rec->size = (U32B)fd.nFileSizeLow;
@@ -428,6 +551,7 @@ int pf_find_next(FindRec *rec)
                 FileTimeToDosDateTime(&lft, &d, &t)) {
                 rec->dostime = ((U32B)d << 16) | (U32B)t;
             } else rec->dostime = 0;
+            rec->systime = systime_from_filetime(&fd.ftLastWriteTime);
         }
         return 1;
     }
@@ -436,12 +560,28 @@ int pf_find_next(FindRec *rec)
         DIR *dp = (DIR *)rec->handle;
         struct dirent *de;
         while ((de = readdir(dp)) != NULL) {
+            char full[520];
+            struct stat st;
             strncpy(rec->name, de->d_name, sizeof(rec->name)-1);
             rec->name[sizeof(rec->name)-1] = 0;
-            pf_uppercase(rec->name);
+            if (dos_names_mode) pf_uppercase(rec->name);
             rec->attr = 0x20;
             rec->size = 0;
             rec->dostime = 0;
+            rec->systime = 0;
+            full[0] = 0;
+            if (strlen(rec->dir) + strlen(de->d_name) + 1 < sizeof(full)) {
+                strcpy(full, rec->dir);
+                strcat(full, "/");
+                strcat(full, de->d_name);
+            }
+            if (full[0] && lstat(full, &st) == 0) {
+                if (S_ISDIR(st.st_mode)) rec->attr |= 0x10;
+                if (!(st.st_mode & 0222)) rec->attr |= 0x01;
+                rec->size = (U32B)st.st_size;
+                rec->dostime = dos_from_time(st.st_mtime);
+                rec->systime = (U32B)st.st_mtime;
+            }
             return 1;
         }
         return 0;

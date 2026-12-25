@@ -114,6 +114,7 @@ int arc_read_header(int fd, Fheader *h)
 {
     unsigned char b[17];
     unsigned char c;
+    unsigned char mi[255];
     long hpos;
     int i;
 
@@ -121,22 +122,31 @@ int arc_read_header(int fd, Fheader *h)
     hpos = pf_lseek(fd, 0, PF_SEEK_CUR);
     if (hpos < 0) return 0;
     if (!read_exact(fd, b, 17)) return 0;
-    if (!((b[0] >= 0x20 && b[0] <= 0x22) || b[0] == 0x2e || b[0] == 0x2f))
+    if (b[0] == 0xff) {
+        /* Deleted entry marker used by original HA / Ha32 / Unix HA. */
+        h->deleted = 1;
+        h->rawtype = 0xff;
+        h->type = (unsigned char)(b[0] & 0x0f);
+        h->ver = (unsigned char)(b[0] >> 4);
+    } else if ((b[0] >= 0x20 && b[0] <= 0x22) || b[0] == 0x2e || b[0] == 0x2f) {
+        h->rawtype = b[0];
+        h->type = (unsigned char)(b[0] & 0x0f);
+        h->ver = (unsigned char)(b[0] >> 4);
+    } else {
         return 0;
-    h->rawtype = b[0];
-    h->type = (unsigned char)(b[0] & 0x0f);
-    h->ver = (unsigned char)(b[0] >> 4);
+    }
     h->clen = get_le32(b + 1);
     h->olen = get_le32(b + 5);
     h->crc = get_le32(b + 9);
     h->time = get_le32(b + 13);
-    if ((S32B)h->clen > (S32B)h->olen) return 0;
+    if (!h->deleted && (S32B)h->clen > (S32B)h->olen) return 0;
 
     i = 0;
     for (;;) {
         if (!read_exact(fd, &c, 1)) return 0;
         if (c == 0) break;
-        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+        if (dos_names_mode && c >= 'a' && c <= 'z')
+            c = (unsigned char)(c - 'a' + 'A');
         if (c == 0xff) c = '\\';
         if (i < (int)sizeof(h->path) - 1) h->path[i++] = (char)c;
         else return 0;
@@ -147,18 +157,40 @@ int arc_read_header(int fd, Fheader *h)
     for (;;) {
         if (!read_exact(fd, &c, 1)) return 0;
         if (c == 0) break;
-        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+        if (dos_names_mode && c >= 'a' && c <= 'z')
+            c = (unsigned char)(c - 'a' + 'A');
         if (i < (int)sizeof(h->name) - 1) h->name[i++] = (char)c;
         else return 0;
     }
     h->name[i] = 0;
 
-    {
-        unsigned char mb[3];
-        if (!read_exact(fd, mb, 3)) return 0;
-        h->mdilen = mb[0];
-        h->mdtype = mb[1];
-        h->attr = mb[2];
+    if (!read_exact(fd, &c, 1)) return 0;
+    h->mdilen = c;
+    if (h->mdilen > 0) {
+        if (!read_exact(fd, mi, (int)h->mdilen)) return 0;
+        h->mdtype = mi[0];
+        if (h->mdtype == MSDOSMDH && h->mdilen >= 2) {
+            h->attr = mi[1];
+            h->attr16 = h->attr;
+        } else if (h->mdtype == UNIXMDH && h->mdilen >= 7) {
+            unsigned int mode;
+            h->attr16 = (U16B)(mi[1] | ((U16B)mi[2] << 8));
+            h->uid = (U16B)(mi[3] | ((U16B)mi[4] << 8));
+            h->gid = (U16B)(mi[5] | ((U16B)mi[6] << 8));
+            mode = h->attr16;
+            h->attr = 0;
+            if ((mode & 0xf000U) == 0x4000U) h->attr |= 0x10;
+            else h->attr |= 0x20;
+            if (!(mode & 0x0080U)) h->attr |= 0x01;
+        } else {
+            /* Ha32/HA compatibility fallback for non-MS-DOS headers. */
+            h->attr = (h->type == M_DIR) ? 0x10 : 0x20;
+            h->attr16 = h->attr;
+        }
+    } else {
+        h->mdtype = 0;
+        h->attr = (h->type == M_DIR) ? 0x10 : 0x20;
+        h->attr16 = h->attr;
     }
     h->mylen = h->mdilen + 20u + (unsigned)strlen(h->path) + (unsigned)strlen(h->name);
     if (pf_lseek(fd, hpos + (long)h->mylen, PF_SEEK_SET) < 0) return 0;
@@ -273,7 +305,9 @@ int store_entry(AddEntry *e, int fd, const char *arcname_for_progress)
     memset(&h, 0, sizeof(h));
     h.ver = MYVER;
     h.olen = olen;
-    h.time = dos_to_ha_time(e->dostime);
+    h.time = dos_names_mode ? dos_to_ha_time(e->dostime)
+                            : (e->systime ? e->systime
+                                          : dos_to_std_time(e->dostime));
     h.mdilen = 2;
     h.mdtype = MSDOSMDH;
     h.attr = e->attr;
@@ -421,10 +455,15 @@ int rebuild_existing(const char *srcname, const char *tmpname, int cmd,
         if (hpos < 0) break;
         if (!arc_read_header(srcfd, &hd)) break;
         nextpos = hpos + (long)hd.mylen + (long)hd.clen;
+        if (hd.deleted) {
+            pf_lseek(srcfd, nextpos, PF_SEEK_SET);
+            continue;
+        }
 
         if (cmd == 1) {
             AddEntry *matched = NULL;
-            int action = find_add_match(hd.path, hd.name, hd.olen, hd.time,
+            int action = find_add_match(hd.path, hd.name, hd.olen,
+                                        header_time_to_dos(&hd),
                                         hd.attr, no_paths, &matched);
             int keep = 1;
             int replace = 0;

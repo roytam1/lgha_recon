@@ -44,6 +44,7 @@ extern int asc_minlenlim;
 extern int no_paths;      /* /e : do not use path names */
 extern int overwrite_all; /* /o */
 extern int option_attr_any; /* /a : allow hidden/system files */
+extern int dos_names_mode; /* /8 : DOS 8.3 uppercase names and legacy timestamps */
 extern int exit_code;
 
 /* header fields used by main/archive */
@@ -60,7 +61,11 @@ typedef struct {
     unsigned mdilen;
     unsigned mylen;
     unsigned char mdtype;
-    unsigned char attr;
+    unsigned char attr;     /* derived DOS-compatible attribute byte */
+    U16B attr16;            /* raw machine attribute/mode word */
+    U16B uid;
+    U16B gid;
+    unsigned char deleted;  /* 0xFF tombstone record */
 } Fheader;
 
 #endif

@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <time.h>
 #include "ha.h"
 #include "error.h"
 #include "misc.h"
@@ -197,6 +198,26 @@ void str_upper(char *s)
     }
 }
 
+int ha_stricmp(const char *a, const char *b)
+{
+    for (;;) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'a' && ca <= 'z') ca = (unsigned char)(ca - 'a' + 'A');
+        if (cb >= 'a' && cb <= 'z') cb = (unsigned char)(cb - 'a' + 'A');
+        if (ca != cb) return (int)ca - (int)cb;
+        if (ca == 0) return 0;
+    }
+}
+
+void uppercase_patterns(PNode *p)
+{
+    while (p) {
+        str_upper(p->pat);
+        p = p->next;
+    }
+}
+
 void append_dot_pattern(char *s, size_t sz)
 {
     int n = (int)strlen(s);
@@ -275,7 +296,7 @@ void append_ha_extension(char *s, size_t sz)
         if (c == '\\' || c == '/' || c == ':') break;
     }
     if ((size_t)len + 3 < sz) {
-        strcpy(s + len, ".HA");
+        strcpy(s + len, dos_names_mode ? ".HA" : ".ha");
     }
 }
 
@@ -309,7 +330,15 @@ int has_wildcard(const char *s)
     return 0;
 }
 
-/* Exact port of LGHA's wildcard matcher (sub_148C1). */
+/* Exact port of LGHA's wildcard matcher (sub_148C1), with ASCII
+   case-insensitive comparison so preserved-case names match DOS masks. */
+static int wc_same(unsigned char a, unsigned char b)
+{
+    if (a >= 'a' && a <= 'z') a = (unsigned char)(a - 'a' + 'A');
+    if (b >= 'a' && b <= 'z') b = (unsigned char)(b - 'a' + 'A');
+    return a == b;
+}
+
 int wildcard_match(const char *pat, const char *str)
 {
     typedef struct { int si, di; char ch; } Frame;
@@ -335,7 +364,7 @@ int wildcard_match(const char *pat, const char *str)
       loc_14913:
         if (si >= dx) goto loc_148EE;
         al = pat[si++];
-        if (al == str[di]) { di++; continue; }
+        if (wc_same((unsigned char)al, (unsigned char)str[di])) { di++; continue; }
         if (al == '*') goto loc_1492A;
         if (al != '?') goto loc_148EE;
         goto loc_14947;
@@ -346,7 +375,7 @@ int wildcard_match(const char *pat, const char *str)
         if (al == '?') goto loc_1492A;
       loc_14937:
         if (di < cx) {
-            if (str[di] == al) {
+            if (wc_same((unsigned char)str[di], (unsigned char)al)) {
                 al = '*';
                 si--;
                 goto loc_14947;
@@ -467,7 +496,6 @@ static void add_masks_file(PNode **head, PNode **tail, const char *pattern, int 
             if (c == EOF || c == 0x1a) {
                 if (got_any && len > 0) {
                     line[len] = 0;
-                    str_upper(line);
                     add_mask_pattern(head, tail, line, cmd);
                 }
                 break;
@@ -477,7 +505,6 @@ static void add_masks_file(PNode **head, PNode **tail, const char *pattern, int 
                 int c2 = fgetc(f);
                 if (c2 != '\n' && c2 != EOF) ungetc(c2, f);
                 line[len] = 0;
-                str_upper(line);
                 if (len > 0) add_mask_pattern(head, tail, line, cmd);
                 else add_pattern_to(head, tail, "");
                 len = 0;
@@ -525,7 +552,8 @@ int match_archive_name(const char *path, const char *name)
 }
 
 void add_file_entry(const char *pathprefix, const char *name,
-                    int attr, U32B dostime, U32B size, int allow_hidden)
+                    int attr, U32B dostime, U32B systime, U32B size,
+                    int allow_hidden)
 {
     char full[256];
     char norm[256];
@@ -538,10 +566,10 @@ void add_file_entry(const char *pathprefix, const char *name,
     if (pl + strlen(name) + 1 >= sizeof(full)) return;
     strcpy(full, pathprefix);
     strcat(full, name);
-    str_upper(full);
+    if (dos_names_mode) str_upper(full);
 
     for (p = add_list; p; p = p->next) {
-        if (strcmp(p->full, full) == 0) return;
+        if (ha_stricmp(p->full, full) == 0) return;
     }
     strcpy(norm, full);
     append_dot_pattern(norm, sizeof(norm));
@@ -556,6 +584,7 @@ void add_file_entry(const char *pathprefix, const char *name,
     e->flag = 0;
     e->attr = (unsigned char)attr;
     e->dostime = dostime;
+    e->systime = systime ? systime : dos_to_std_time(dostime);
     e->size = size;
     strcpy(e->full, full);
     if (!add_list) add_list = add_tail = e;
@@ -564,8 +593,8 @@ void add_file_entry(const char *pathprefix, const char *name,
 
 static int skip_name_ra(const char *name)
 {
-    if (strcmp(name, "~LGHA~.~1~") == 0) return 1;
-    if (strcmp(name, g_arcname_buf) == 0) return 1;
+    if (ha_stricmp(name, "~LGHA~.~1~") == 0) return 1;
+    if (ha_stricmp(name, g_arcname_buf) == 0) return 1;
     return 0;
 }
 
@@ -583,7 +612,8 @@ static void scan_flat(const char *pattern_in, int store_dirs)
         if (strcmp(rec.name, ".") == 0 || strcmp(rec.name, "..") == 0) continue;
         if (rec.attr & 0x10) continue;
         if (!skip_name_ra(rec.name))
-            add_file_entry(path, rec.name, rec.attr, rec.dostime, rec.size, 0);
+            add_file_entry(path, rec.name, rec.attr, rec.dostime,
+                           rec.systime, rec.size, 0);
     } while (pf_find_next(&rec));
     pf_find_close(&rec);
 
@@ -591,9 +621,10 @@ static void scan_flat(const char *pattern_in, int store_dirs)
         /* Original uses the literal "*.*" mask in the current directory. */
         if (pf_find_first("*.*", &rec)) {
             do {
-                if (rec.name[0] == '.') continue;
+                if (strcmp(rec.name, ".") == 0 || strcmp(rec.name, "..") == 0) continue;
                 if (rec.attr & 0x10)
-                    add_file_entry("", rec.name, rec.attr, rec.dostime, rec.size, 0);
+                    add_file_entry("", rec.name, rec.attr, rec.dostime,
+                                   rec.systime, rec.size, 0);
             } while (pf_find_next(&rec));
             pf_find_close(&rec);
         }
@@ -614,11 +645,12 @@ static void scan_recursive(const char *pattern_in, int store_dirs)
     if (strlen(scanpat) + 4 < sizeof(scanpat)) strcat(scanpat, "*.*");
     if (!pf_find_first(scanpat, &rec)) return;
     do {
-        if (rec.name[0] == '.') continue;
+        if (strcmp(rec.name, ".") == 0 || strcmp(rec.name, "..") == 0) continue;
         if (skip_name_ra(rec.name)) continue;
         if (rec.attr & 0x10) {
             if (store_dirs)
-                add_file_entry(path, rec.name, rec.attr, rec.dostime, rec.size, 0);
+                add_file_entry(path, rec.name, rec.attr, rec.dostime,
+                               rec.systime, rec.size, 0);
             {
                 char child[512];
                 strncpy(child, path, sizeof(child)-1);
@@ -636,7 +668,8 @@ static void scan_recursive(const char *pattern_in, int store_dirs)
             normname[sizeof(normname)-1] = 0;
             append_dot_pattern(normname, sizeof(normname));
             if (wildcard_match(namepat, normname))
-                add_file_entry(path, rec.name, rec.attr, rec.dostime, rec.size, 0);
+                add_file_entry(path, rec.name, rec.attr, rec.dostime,
+                               rec.systime, rec.size, 0);
         }
     } while (pf_find_next(&rec));
     pf_find_close(&rec);
@@ -739,6 +772,78 @@ U32B ha_time_to_dos(U32B t)
     return ((U32B)cx << 16) | (ax & 0xffffUL);
 }
 
+/* Standard Unix/HA timestamp conversions (Ha32.dll / Unix HA port). */
+U32B dos_to_std_time(U32B dt)
+{
+    U16B date = (U16B)(dt >> 16);
+    U16B tim = (U16B)(dt & 0xffff);
+    struct tm t;
+    time_t r;
+
+    memset(&t, 0, sizeof(t));
+    t.tm_year = (int)((date >> 9) & 0x7f) + 80;
+    t.tm_mon  = (int)((date >> 5) & 0x0f) - 1;
+    t.tm_mday = (int)(date & 0x1f);
+    t.tm_hour = (int)((tim >> 11) & 0x1f);
+    t.tm_min  = (int)((tim >> 5) & 0x3f);
+    t.tm_sec  = (int)(tim & 0x1f) * 2;
+    t.tm_isdst = -1;
+    r = mktime(&t);
+    if (r < 0) return 0;
+    return (U32B)r;
+}
+
+U32B std_time_to_dos(U32B t)
+{
+    time_t tt = (time_t)t;
+    struct tm *lt = localtime(&tt);
+    U32B date, tim;
+
+    if (!lt) return 0;
+    date = ((U32B)(lt->tm_year - 80) & 0x7fUL) << 9;
+    date |= ((U32B)(lt->tm_mon + 1) & 0x0fUL) << 5;
+    date |= (U32B)lt->tm_mday & 0x1fUL;
+    tim = ((U32B)lt->tm_hour & 0x1fUL) << 11;
+    tim |= ((U32B)lt->tm_min & 0x3fUL) << 5;
+    tim |= ((U32B)(lt->tm_sec / 2)) & 0x1fUL;
+    return (date << 16) | tim;
+}
+
+int header_uses_std_time(const Fheader *h)
+{
+    if (h->mdtype == UNIXMDH) return 1;
+    if (dos_names_mode) return 0; /* /8: LGHA/DOS timestamp bias */
+    return 1;                      /* default: Ha32 / standard HA time_t */
+}
+
+U32B header_time_to_dos(const Fheader *h)
+{
+    if (header_uses_std_time(h)) return std_time_to_dos(h->time);
+    return ha_time_to_dos(h->time);
+}
+
+int header_is_dir(const Fheader *h)
+{
+    if (h->type == M_DIR) return 1;
+    if (h->attr & 0x10) return 1;
+    if (h->mdtype == UNIXMDH && h->mdilen >= 7) {
+        if ((h->attr16 & 0xf000U) == 0x4000U) return 1;
+    }
+    return 0;
+}
+
+int header_is_special(const Fheader *h)
+{
+    if (h->type == M_SPECIAL) return 1;
+    if (h->mdtype == UNIXMDH && h->mdilen >= 7) {
+        unsigned int t = (unsigned int)(h->attr16 & 0xf000U);
+        if (t == 0x1000U || t == 0x2000U || t == 0x6000U ||
+            t == 0xa000U || t == 0xc000U)
+            return 1;
+    }
+    return 0;
+}
+
 static int cmp_dt(U32B a, U32B b)
 {
     S16B ah = (S16B)(a >> 16), bh = (S16B)(b >> 16);
@@ -752,11 +857,11 @@ static int cmp_dt(U32B a, U32B b)
 
 /* Port of sub_10EC1. */
 int find_add_match(const char *path, const char *name, U32B olen,
-                   U32B archive_time, unsigned char attr, int no_paths,
+                   U32B archive_dostime, unsigned char attr, int no_paths,
                    AddEntry **match)
 {
     char arc[512], arcn[512];
-    U32B adt = ha_time_to_dos(archive_time);
+    U32B adt = archive_dostime;
     AddEntry *newer = NULL, *older = NULL;
     AddEntry *p;
 
@@ -781,7 +886,7 @@ int find_add_match(const char *path, const char *name, U32B olen,
         strncpy(entn, ent, sizeof(entn)-1);
         entn[sizeof(entn)-1] = 0;
         append_dot_pattern(entn, sizeof(entn));
-        if (strcmp(arcn, entn) != 0) continue;
+        if (ha_stricmp(arcn, entn) != 0) continue;
 
         if (cmp_dt(adt, p->dostime) == 0 && attr == p->attr && olen == p->size) {
             *match = p;

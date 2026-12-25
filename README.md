@@ -6,7 +6,12 @@ Harri Hirvola.
 
 The program reads and writes the HA archive format, implements the CPY, ASC and
 HSC methods, and reproduces the command-line and DOS-oriented behaviour of the
-original `orig/LGHA.EXE`.
+original `orig/LGHA.EXE`. By default it preserves filename case and long names
+and uses standard HA/Unix timestamps compatible with `Ha32.dll` and the Linux
+HA 0.999 port. The `/8` switch restores the original LGHA behaviour: uppercase
+DOS 8.3 short names and legacy `+0x3840` timestamps. The reader also accepts
+foreign machine headers, `0xFF` tombstone records, Unix special-file entries
+and arbitrary machine-header lengths.
 
 ## Building
 
@@ -64,6 +69,7 @@ Options may use `/` or `-` as their prefix. A bare `/` or `-` is ignored, and
 | `w<path>` | Prefix for temporary archive files |
 | `c<number>` | ASC packing search depth / maximum match count (default 1024) |
 | `l<number>` | ASC minimal distance limit (default 8192) |
+| `8` | DOS 8.3 mode: uppercase 8.3 short names (using `cAlternateFileName` when available), uppercase archive/pattern arguments, and legacy LGHA `+0x3840` timestamp handling for MS-DOS-header entries. Without `/8`, paths and names keep their original case/long forms and standard `time_t` timestamps are used. |
 
 Arguments:
 
@@ -84,9 +90,13 @@ lgha /?
 
 ## Archive format
 
-The on-disk format is documented in [FORMAT.md](FORMAT.md). LGHA archives are
-HA version-2 archives with a standard 2-byte MS-DOS machine header
-(`mdtype = 1`, followed by the DOS attribute byte).
+The on-disk format is documented in [FORMAT.md](FORMAT.md). LGHA writes HA
+version-2 archives with the standard 2-byte MS-DOS machine header
+(`mdtype = 1`, followed by the DOS attribute byte). The default writer stores
+standard `time_t` timestamps and preserves filename case; `/8` writes legacy
+LGHA DOS timestamps. The reader accepts both formats as well as Unix HA
+(`UNIXMDH`) machine headers, tombstone records, arbitrary header lengths and
+special-file entries.
 
 ## Differences between original HA and LGHA
 
@@ -102,7 +112,7 @@ interfaces and defaults.
 | Commands | `a`, `e`, `x`, `l`, `d`, `f`, `u`, `t` | Same commands plus `s` to create a self-extracting `.EXE` |
 | Method selection | Tries requested/all methods on the whole file and keeps the smallest result | Default heuristic: for small files tries ASC and HSC in memory and keeps the smaller; for files larger than `0xC000` bytes samples `0x6000` bytes around the midpoint; falls back to CPY if compression does not shrink the file |
 | ASC tuning | Fixed source constants (`MINLENLIM = 4096`) | Runtime `/c` (default 1024) and `/l` (default 8192) switches; ASC decoder uses a `0x8000` dictionary ring while the encoder retains the original `0x7CF2` ring |
-| Special files | `s` switch includes/finds special files | No special-file creation switch; `s` is the SFX command (method ID `0x2F` remains reserved in the format) |
+| Special files | `s` switch includes/finds special files | No special-file creation switch; `s` is the SFX command, but the reader accepts method ID `0x2F` entries (Unix symlinks/FIFOs/devices) and extracts them best-effort |
 | Attributes | `a` switch controls whether stored attributes are applied when extracting; `s` controls inclusion of hidden/system files | `/a` allows hidden/system files to be added; extraction restores the stored DOS attributes automatically (unless overridden by the operation) |
 | Overwrite handling | `y` assumes yes to questions | `/o` overwrites existing files; interactive overwrite prompts support `y`, `n`, `a` (all) and `q` (quit); SFX output has its own overwrite prompt |
 | Exclusions | No exclusion switch | `/x<mask>` and `/x@<list>` exclude files from operations |
@@ -111,24 +121,47 @@ interfaces and defaults.
 | Paging | No pause option | `/p` pauses after every 24 lines |
 | Extraction path | No destination-prefix argument | A trailing `\` argument sets an extraction destination prefix |
 | Directory handling | `d` switch stores directories | `/d` stores directory entries; `/r` recurses; `/e` strips path names |
+| Names and case | Platform-native case and long names | Default preserves case and long names (appends lowercase `.ha` when no extension is given); `/8` selects DOS 8.3 uppercase short names and legacy uppercase archive arguments (appends `.HA`) |
+| Timestamps | Standard HA `time_t` (Ha32/Linux) | Default writes/reads standard `time_t`; `/8` uses LGHA's `+0x3840` local wall-clock bias on MS-DOS-header entries |
+| Mach headers / special files | `UNIXMDH` on Unix; `s` handles symlinks, FIFOs and devices | Reads arbitrary machine-header lengths, `MSDOSMDH`, `UNIXMDH`, fallback attributes for unknown types, `0xFF` tombstones and Unix special entries; writer emits the 2-byte MS-DOS header |
 | List output | Original HA column/format layout | LGHA-specific `filename / original / compressed / rate / date / time / rhsdam / CRC-32` layout, with `/f` showing stored paths |
 | Progress/messages | Original HA message format | LGHA-specific `Packing`/`Unpacking`/`Storing` progress and final ratio output |
 
 ### Compatibility notes
 
 * **Archive compatibility:** Both programs use the HA `"HA"` archive signature,
-  version-2 headers, method IDs CPY/ASC/HSC, HA timestamps, CRC-32 and the
-  MS-DOS machine header (`mdilen = 2`, `mdtype = 1`, attribute byte). Archives
-  produced by LGHA for the supported methods are readable by the original
-  LGHA, subject to the ASC `/c`/`/l` tuning noted above.
-* **Filename handling:** LGHA follows DOS conventions: stored names and paths
-  are uppercase, path separators are represented by byte `0xFF` in headers,
-  and directory scans use 8.3 short names when the host provides them.
-* **Timestamp bias:** LGHA stores HA timestamps with a `+0x3840` (4-hour)
-  bias relative to its DOS local-time conversion and subtracts it when
-  listing/extracting. See [FORMAT.md](FORMAT.md) for the exact encoding.
+  version-2 headers, method IDs CPY/ASC/HSC/`0xE`/`0x2F`, CRC-32 and the
+  MS-DOS machine header (`mdilen = 2`, `mdtype = 1`, attribute byte). Default
+  archives use standard HA/Unix timestamps and preserved-case names and are
+  readable by `Ha32.dll` and the Linux HA 0.999 port. `/8` archives use the
+  original LGHA DOS 8.3/uppercase and timestamp encoding and are byte-compatible
+  with `orig/LGHA.EXE`, subject to the ASC `/c`/`/l` tuning noted above.
+* **Filename handling:** By default stored names and paths preserve their
+  original case and long form; path separators are represented by byte `0xFF`
+  in headers. With `/8`, directory scans use DOS 8.3 short names (when the host
+  provides them), stored names and arguments are uppercased. Wildcard matching
+  is ASCII case-insensitive in both modes.
+* **Timestamps:** Default archives use standard Unix/HA `time_t` values
+  (local-time based DOS fields are converted through `mktime`/`localtime`, as
+  in `Ha32.dll` and Linux HA). `UNIXMDH` entries always use standard `time_t`.
+  With `/8`, MS-DOS-header entries use LGHA's legacy `+0x3840` (4-hour) bias;
+  see [FORMAT.md](FORMAT.md) for the exact encoding. Use `/8` when listing or
+  extracting an archive written by the original LGHA or by `/8` itself.
+* **Foreign headers and tombstones:** The reader consumes the full `mdilen`
+  bytes (not just a fixed prefix). It understands `MSDOSMDH` (`1`),
+  `UNIXMDH` (`2`: mode, uid, gid) and falls back to directory/file DOS
+  attributes for unknown types. Entries with raw type byte `0xFF` are
+  tombstones: they are skipped when listing, testing or extracting, excluded
+  from the archive file count, and dropped/compacted during add/update/fresh/
+  delete rebuilds.
+* **Special entries:** Unix archives may store symlinks, FIFOs and character/
+  block devices as method `0x2F` entries with `UNIXMDH` metadata. The reader
+  lists and tests them and extracts them on POSIX as native special files; on
+  Windows, symlinks are created when permitted or fall back to a regular file
+  containing the link target, and unsupported device/FIFO types fall back to
+  regular files instead of being skipped as empty regular entries.
 * **CRC:** Both use IEEE CRC-32 over uncompressed data, stored little-endian;
-  CRC is `0` for empty files and directory entries.
+  CRC is `0` for empty files, directory entries and special entries.
 * **Compression payloads:** CPY is raw data; ASC is the arithmetic-coded
   sliding-window method; HSC is the context-model arithmetic method. The
   stream layouts are implemented in `src/acoder.c`, `src/swdict.c`,

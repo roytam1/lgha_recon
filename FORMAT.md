@@ -1,8 +1,9 @@
 # HA / LGHA archive format
 
-This document describes the on-disk format read and written by LGHA v1.1g.
-All multi-byte integers are **little-endian**. The format is compatible with
-HA version-2 archives using the standard MS-DOS machine header.
+The on-disk format is documented here. All multi-byte integers are
+**little-endian**. LGHA writes HA version-2 archives with the standard
+MS-DOS machine header and reads the wider set of HA headers used by
+`Ha32.dll` and the Linux HA 0.999 port.
 
 ## Overall layout
 
@@ -13,13 +14,17 @@ offset  size  contents
 4       ...   entry headers and payloads, back to back
 ```
 
-* `file count` is the number of archive entries, including files, directory
-  entries and special entries (U16, maximum 65535).
+* `file count` is the number of live archive entries, including files,
+  directory entries and special entries (U16, maximum 65535). Tombstone
+  records (raw type `0xFF`) are not counted.
 * There is no archive footer, global CRC, or padding between entries.
 * Each entry consists of a header followed immediately by `clen` bytes of
   compressed data. The next entry starts at the next byte after the payload.
 * LGHA writes entries sequentially and truncates the archive at the logical end
   of the last entry, so the archive ends exactly after the last payload.
+* The reader tolerates arbitrary machine-header lengths and unknown machine
+  header types; writers do not create tombstones (delete/add rebuilds compact
+  the archive), but tombstones may be present in foreign archives.
 
 ## Entry header
 
@@ -40,7 +45,7 @@ offset  size  field
 ...     clen  compressed payload
 ```
 
-For LGHA, `m = 2`, so the machine header is:
+For LGHA-written archives, `m = 2`, so the machine header is:
 
 ```text
 ...     1     mdilen = 2
@@ -51,11 +56,12 @@ For LGHA, `m = 2`, so the machine header is:
 The total header length is therefore:
 
 ```text
-header_len = 17 + strlen(path) + 1 + strlen(name) + 1 + 1 + 2
-           = 22 + strlen(path) + strlen(name)
+header_len = 17 + strlen(path) + 1 + strlen(name) + 1 + 1 + mdilen
+           = 20 + mdilen + len(path) + len(name)
 ```
 
-(Equivalently, `20 + mdilen + len(path) + len(name)`.)
+For LGHA's default 2-byte header this is
+`22 + strlen(path) + strlen(name)`.
 
 ### Type byte
 
@@ -67,28 +73,49 @@ The type byte is `(version << 4) | method`.
 | `0x21` | 2 | `1` | ASC (arithmetic-coded LZ) |
 | `0x22` | 2 | `2` | HSC (context-model arithmetic coding) |
 | `0x2E` | 2 | `0xE` | DIR (directory entry) |
-| `0x2F` | 2 | `0xF` | SPECIAL (reserved; LGHA does not create these) |
+| `0x2F` | 2 | `0xF` | SPECIAL (Unix HA symlinks/FIFOs/devices; read/extracted but not written by LGHA) |
+| `0xFF` | - | - | Tombstone: deleted entry record, not counted in the file count |
 
-LGHA writes version `2` (`MYVER = 2`) and accepts version-2 entries with these
-method identifiers. Method `0xF` is reserved for HA special entries and is not
-emitted by LGHA.
+LGHA writes version `2` (`MYVER = 2`) and accepts version-2 entries with the
+method identifiers above. Method `0xF` is not emitted by LGHA as a writer, but
+the reader accepts and extracts special entries.
 
 ### Path and name
 
-* Both strings are stored in uppercase ASCII (`A`-`Z`, digits and punctuation).
-* `path` is the directory portion of the stored pathname, including the
-  trailing directory separator when non-empty. Every `\` path separator is
-  stored as byte **`0xFF`**. The root directory has an empty path (a single
-  NUL byte).
+* Both strings are NUL-terminated. Path bytes contain the directory portion of
+  the stored pathname, including the trailing directory separator when
+  non-empty. Every path separator is stored as byte **`0xFF`**. The root
+  directory has an empty path (a single NUL byte).
 * `name` is the base filename without a directory separator.
-* Both strings are terminated by a single NUL (`0x00`) byte.
-* Example: a file `SUB\FILE.TXT` stored with paths enabled has:
-  * path bytes: `53 55 42 FF 00` (`"SUB\xFF\0"`)
-  * name bytes: `46 49 4C 45 2E 54 58 54 00` (`"FILE.TXT\0"`)
+* Default LGHA output preserves the original case and long form of names and
+  paths. With `/8` the original LGHA convention applies: names are uppercased
+  and directory scans use DOS 8.3 short names when available.
+* The reader accepts the full fields used by this implementation (up to 255
+  bytes per path/name) and does not uppercase preserved-case names unless `/8`
+  is active.
+* Example: a file `Sub Dir\Long Inner.TXT` stored with paths enabled has:
+  * path bytes: `Sub Dir` followed by `FF 00` (`"Sub Dir\xFF\0"`)
+  * name bytes: `Long Inner.TXT\0`
 * Entries written with `/e` (no path names) have an empty path and only the
   base filename.
 * Directory entries use the directory base name as `name` and store their
   parent path in `path`.
+
+### Machine headers
+
+The machine header starts with a 1-byte `mdilen` count, followed by exactly
+`mdilen` bytes. The reader consumes all `mdilen` bytes for any type.
+
+| `mdtype` | Name | `mdilen` | Machine bytes after `mdtype` |
+|----------|------|----------|------------------------------|
+| `1` | `MSDOSMDH` | 2 (minimum) | DOS attribute byte at `mi[1]`; LGHA writes exactly 2 |
+| `2` | `UNIXMDH` | 7 (minimum) | mode/attr U16 LE at `mi[1..2]`, UID U16 LE at `mi[3..4]`, GID U16 LE at `mi[5..6]` |
+| other | unknown | any | attributes fall back: directory method `0x2E` -> DOS directory `0x10`, otherwise file archive `0x20` |
+
+For `MSDOSMDH` longer than 2 bytes, the first remaining byte is still the DOS
+attribute and the rest is skipped. For `UNIXMDH` longer than 7 bytes, the first
+7 fields are used and the rest is skipped. `mdilen = 0` is also tolerated and
+uses fallback attributes.
 
 ### DOS attribute byte
 
@@ -104,7 +131,36 @@ byte:
 | 5 | `0x20` | Archive |
 
 Directory entries have bit `0x10` set and method `0xE`; their `clen`, `olen`,
-and `crc` fields are all zero.
+and `crc` fields are all zero. For `UNIXMDH`, the mode/attr word uses POSIX
+type bits: `0x4000` directory, `0xA000` symlink, `0x1000` FIFO, `0x2000`
+character device, `0x6000` block device, plus low permission bits (`07777`).
+A directory is recognized by method `0x2E`, DOS attr `0x10`, or Unix mode
+`0x4000`; other Unix special types are recognized from the mode bits.
+
+### Unix special entries
+
+Unix HA stores non-regular, non-directory files as method `0x2F` (`SPECIAL`)
+with `UNIXMDH`. Their payloads use `clen == olen` and `crc == 0`:
+
+| Unix type | Payload |
+|-----------|---------|
+| symlink (`0xA000`) | target path string, NUL-terminated (length includes the NUL) |
+| FIFO (`0x1000`) | empty |
+| char/block device (`0x2000`/`0x6000`) | native `dev_t` bytes (typically 4 bytes little-endian) |
+
+On extraction, POSIX builds create real symlinks, FIFOs and device nodes.
+Windows builds create symlinks when privileges/API support allow it and
+otherwise fall back to a regular file containing the link target; FIFOs and
+devices fall back to regular files with the raw payload rather than being
+silently discarded.
+
+### Tombstone records
+
+Foreign archives (notably `Ha32.dll`) may contain records whose raw type byte
+is `0xFF`. They still carry the normal fixed header, path/name, machine header
+and payload lengths, but they represent deleted entries. They are skipped by
+list/test/extract, excluded from the file count, and dropped when an archive
+is rebuilt (add/update/fresh/delete).
 
 ## Lengths and payloads
 
@@ -132,7 +188,24 @@ archives; directory entries also store `crc = 0`.
 
 ## Timestamps
 
-The 32-bit `time` field uses LGHA's HA timestamp representation:
+There are two timestamp conventions in HA archives. The `time` field is always
+a 32-bit unsigned value.
+
+### Standard HA / Unix timestamp (default; `Ha32.dll` and Linux HA)
+
+`time` is a standard Unix `time_t` value: seconds since 1970-01-01 UTC. Listing
+formats it in local time (`localtime`). Reading/extracting sets the file time
+directly from this value. Writing converts the scanned file's standard
+timestamp directly; for DOS packed timestamps, fields are converted through
+the local timezone with `mktime`.
+
+`UNIXMDH` entries always use this standard representation. On hosts where
+DOS-packed timestamps have only 2-second resolution, readers still apply the
+full `time_t` resolution available in the archive.
+
+### Legacy LGHA timestamp (`/8` mode)
+
+The original LGHA v1.1g stored MS-DOS-header timestamps with a bias:
 
 ```text
 time = nominal_local_seconds_since_1970_01_01 + 0x3840
@@ -140,25 +213,32 @@ time = nominal_local_seconds_since_1970_01_01 + 0x3840
 
 where `0x3840` is a 14400-second (4-hour) bias used by LGHA. The nominal
 seconds value is computed from the local DOS date/time fields using LGHA's
-HA calendar conversion. When listing or extracting, LGHA subtracts `0x3840`
-before formatting or converting back to a packed DOS date/time.
+HA calendar conversion. When listing or extracting in `/8` mode, LGHA
+subtracts `0x3840` before formatting or converting back to a packed DOS
+date/time.
 
-Because DOS timestamps are packed with a 2-second resolution and a 1980–2107
-year range, dates outside the normal DOS range are subject to the original
-LGHA conversion quirks (for example, pre-1980 and far-future values may wrap
-or fail to set). Valid timestamps are preserved to two-second precision.
+Because this representation is ambiguous with standard `time_t` in a
+2-byte `MSDOSMDH` header, `/8` selects the legacy interpretation while default
+mode treats `MSDOSMDH` timestamps as standard `time_t`. Use `/8` to list or
+extract archives produced by the original LGHA (or written by this program
+with `/8`). DOS timestamps have 2-second resolution and a 1980–2107 range;
+original LGHA conversion quirks outside that range are preserved in `/8`
+mode.
 
 ## Entry ordering and reading
 
 * Entries appear in the order they were added/scanned by the archiving
   operation. There is no required sort order.
-* To read an archive, start at offset 4, read `count` entries; after reading a
-  header, skip `clen` bytes to reach the next entry.
-* The LGHA reader expects the standard 2-byte MS-DOS machine header
-  (`mdilen = 2`, `mdtype = 1`). Archives using a different machine header
-  layout are not supported by this reconstruction.
-* Directory entries and empty files still occupy a header and contribute to
-  the `file count`.
+* To read an archive, start at offset 4. For each live entry, read a header,
+  skip its payload (`clen` bytes) to reach the next entry. Tombstone (`0xFF`)
+  headers are parsed only to locate the next entry and are skipped.
+* The reader accepts `MSDOSMDH`, `UNIXMDH`, arbitrary `mdilen`, unknown machine
+  types with fallback attributes, and long preserved-case names. Writers emit
+  the standard 2-byte MS-DOS machine header with `mdilen = 2`, `mdtype = 1`.
+* Directory entries, empty files and special entries occupy a header and
+  contribute to the `file count`; tombstone records do not.
+* Old original LGHA readers expect uppercase 8.3 names and the legacy timestamp
+  bias, so archives intended for `orig/LGHA.EXE` should be written with `/8`.
 
 ## Relationship to the original HA format
 
@@ -168,13 +248,15 @@ project:
 * `"HA"` signature and 16-bit entry count at the start of the archive;
 * 17-byte numeric entry header with version/method byte, lengths, CRC and
   timestamp;
-* NUL-terminated uppercase path/name strings with `0xFF` path separators;
-* length-prefixed machine-specific information following the name;
-* method IDs `0` CPY, `1` ASC, `2` HSC, `0xE` directory, `0xF` special;
-* a 2-byte MS-DOS machine header consisting of type `1` (`MSDOSMDH`) and the
-  DOS attribute byte.
+* NUL-terminated path/name strings with `0xFF` path separators (preserved case
+  by default, uppercase 8.3 under `/8`);
+* length-prefixed machine-specific information following the name, including
+  `MSDOSMDH` (`mdtype = 1`, 2 bytes), `UNIXMDH` (`mdtype = 2`, 7 bytes:
+  mode/uid/gid) and `0xFF` tombstone records;
+* method IDs `0` CPY, `1` ASC, `2` HSC, `0xE` directory, `0xF` special
+  (symlink/FIFO/device payloads as described above).
 
-LGHA-specific details are the timestamp conversion/bias above, its ASC
-tuning defaults (`/c`, `/l`), and its SFX command, which prepends an embedded
-DOS SFX loader to an ordinary archive stream without changing the archive
-format itself.
+LGHA-specific details are the optional `/8` legacy uppercase/8.3 naming and
+timestamp bias, its ASC tuning defaults (`/c`, `/l`), and its SFX command,
+which prepends an embedded DOS SFX loader to an ordinary archive stream
+without changing the archive format itself.

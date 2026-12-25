@@ -9,8 +9,10 @@
 
 typedef struct {
     char name[260];
+    char dir[260];   /* directory scanned (POSIX enumeration) */
     unsigned char attr;
     U32B dostime;   /* DOS packed: (date << 16) | time */
+    U32B systime;   /* standard Unix timestamp */
     U32B size;
     void *handle;   /* platform find handle */
     int valid;
@@ -33,9 +35,17 @@ int pf_truncate(int fd, long len);
 
 int pf_get_attr(const char *path);           /* returns DOS attr byte or -1 */
 int pf_set_attr(const char *path, int attr);
+int pf_set_unix_attrs(const char *path, unsigned int mode,
+                      unsigned int uid, unsigned int gid);
 U32B pf_get_dostime(const char *path);        /* (date<<16)|time */
 void pf_set_dostime_fd(int fd, U32B dostime);
 void pf_set_dostime_path(const char *path, U32B dostime);
+void pf_set_unix_time_path(const char *path, U32B t);
+
+int pf_make_symlink(const char *target, const char *path);
+int pf_make_fifo(const char *path, unsigned int mode);
+int pf_make_device(const char *path, unsigned int mode,
+                   unsigned long dev, int is_block);
 
 int pf_find_first(const char *pattern, FindRec *rec);
 int pf_find_next(FindRec *rec);
